@@ -1,0 +1,16 @@
+name: UpdateSystemAL2023
+description: Update Amazon Linux 2023 system packages to latest versions
+schemaVersion: 1.0
+phases:
+  - name: build
+    steps:
+      - name: UpdatePackageManager
+        action: ExecuteBash
+        inputs:
+          commands:
+            - dnf update -y
+      - name: CleanupCache
+        action: ExecuteBash
+        inputs:
+          commands:
+            - dnf clean all

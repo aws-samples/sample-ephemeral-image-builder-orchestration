@@ -1,0 +1,27 @@
+name: SecurityHardening
+description: Apply basic security hardening configurations
+schemaVersion: 1.0
+phases:
+  - name: build
+    steps:
+      - name: DisableRootLogin
+        action: ExecuteBash
+        inputs:
+          commands:
+            - sed -i 's/^#*PermitRootLogin.*/PermitRootLogin no/' /etc/ssh/sshd_config
+            - sed -i 's/^#*PasswordAuthentication.*/PasswordAuthentication no/' /etc/ssh/sshd_config
+      - name: ConfigureFirewall
+        action: ExecuteBash
+        inputs:
+          commands:
+            - apt-get install -y ufw
+            - ufw --force enable
+            - ufw default deny incoming
+            - ufw default allow outgoing
+            - ufw allow 22/tcp
+      - name: SetPasswordPolicy
+        action: ExecuteBash
+        inputs:
+          commands:
+            - apt-get install -y libpam-pwquality
+            - sed -i 's/^# minlen.*/minlen = 12/' /etc/security/pwquality.conf

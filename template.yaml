@@ -1,0 +1,389 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Ephemeral EC2 Image Builder Pipeline Orchestration
+
+Parameters:
+  RecipeBucketName:
+    Type: String
+    Description: Name of an S3 bucket in THIS account that holds recipes and components
+    AllowedPattern: '^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$'
+  
+  InfrastructureConfigArn:
+    Type: String
+    Description: ARN of Image Builder infrastructure configuration
+  
+  DistributionConfigArn:
+    Type: String
+    Description: ARN of Image Builder distribution configuration
+  
+  LogLevel:
+    Type: String
+    Description: Logging level for Lambda functions
+    Default: INFO
+    AllowedValues:
+      - DEBUG
+      - INFO
+      - WARNING
+      - ERROR
+
+Globals:
+  Function:
+    Runtime: python3.11
+    Timeout: 300
+    MemorySize: 512
+    Tracing: Active
+    ReservedConcurrentExecutions: 5
+    Environment:
+      Variables:
+        LOG_LEVEL: !Ref LogLevel
+        RECIPE_BUCKET: !Ref RecipeBucketName
+        EXPECTED_BUCKET_OWNER: !Ref AWS::AccountId
+
+Resources:
+  PipelineApi:
+    Type: AWS::Serverless::Api
+    Properties:
+      StageName: prod
+      TracingEnabled: true
+      MethodSettings:
+        - ResourcePath: '/*'
+          HttpMethod: '*'
+          ThrottlingRateLimit: 1
+          ThrottlingBurstLimit: 2
+      Auth:
+        DefaultAuthorizer: AWS_IAM
+      AccessLogSetting:
+        DestinationArn: !GetAtt ApiGatewayLogGroup.Arn
+        Format: '$context.requestId $context.error.message $context.error.messageString'
+
+  ApiGatewayLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/apigateway/${AWS::StackName}-pipeline-api'
+      RetentionInDays: 7
+
+  TriggerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/api/lambdas/trigger/
+      Handler: handler.lambda_handler
+      Role: !GetAtt TriggerLambdaRole.Arn
+      Environment:
+        Variables:
+          STATE_MACHINE_ARN: !GetAtt PipelineOrchestrationStateMachine.Arn
+          INFRASTRUCTURE_CONFIG_ARN: !Ref InfrastructureConfigArn
+          DISTRIBUTION_CONFIG_ARN: !Ref DistributionConfigArn
+      Events:
+        TriggerApi:
+          Type: Api
+          Properties:
+            RestApiId: !Ref PipelineApi
+            Path: /pipelines
+            Method: POST
+
+  TriggerLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        - arn:aws:iam::aws:policy/AWSXRayDaemonWriteAccess
+      Policies:
+        - PolicyName: StepFunctionsStartExecution
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - states:StartExecution
+                Resource:
+                  - !GetAtt PipelineOrchestrationStateMachine.Arn
+
+  StatusFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/api/lambdas/status/
+      Handler: handler.lambda_handler
+      Role: !GetAtt StatusLambdaRole.Arn
+      Environment:
+        Variables:
+          STATE_MACHINE_ARN: !GetAtt PipelineOrchestrationStateMachine.Arn
+      Events:
+        StatusApi:
+          Type: Api
+          Properties:
+            RestApiId: !Ref PipelineApi
+            Path: /pipelines/{executionId}
+            Method: GET
+
+  StatusLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        - arn:aws:iam::aws:policy/AWSXRayDaemonWriteAccess
+      Policies:
+        - PolicyName: StepFunctionsDescribeExecution
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - states:DescribeExecution
+                Resource:
+                  - !Sub 'arn:aws:states:${AWS::Region}:${AWS::AccountId}:execution:${PipelineOrchestrationStateMachine.Name}:*'
+
+  PipelineOrchestrationStateMachine:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      DefinitionUri: src/state_machine/definition.asl.json
+      DefinitionSubstitutions:
+        CreatePipelineFunctionArn: !GetAtt CreatePipelineFunction.Arn
+        MonitorPipelineFunctionArn: !GetAtt MonitorPipelineFunction.Arn
+        CleanupPipelineFunctionArn: !GetAtt CleanupPipelineFunction.Arn
+      Role: !GetAtt StepFunctionsExecutionRole.Arn
+      Tracing:
+        Enabled: true
+      Logging:
+        Level: ALL
+        IncludeExecutionData: true
+        Destinations:
+          - CloudWatchLogsLogGroup:
+              LogGroupArn: !GetAtt StateMachineLogGroup.Arn
+
+  StepFunctionsExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: states.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AWSXRayDaemonWriteAccess
+      Policies:
+        - PolicyName: LambdaInvocation
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - lambda:InvokeFunction
+                Resource:
+                  - !GetAtt CreatePipelineFunction.Arn
+                  - !GetAtt MonitorPipelineFunction.Arn
+                  - !GetAtt CleanupPipelineFunction.Arn
+        - PolicyName: ImageBuilderAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - imagebuilder:StartImagePipelineExecution
+                Resource: !Sub 'arn:${AWS::Partition}:imagebuilder:${AWS::Region}:${AWS::AccountId}:image-pipeline/*'
+        - PolicyName: IAMServiceLinkedRole
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - iam:CreateServiceLinkedRole
+                Resource: 'arn:aws:iam::*:role/aws-service-role/imagebuilder.amazonaws.com/AWSServiceRoleForImageBuilder'
+                Condition:
+                  StringLike:
+                    'iam:AWSServiceName': 'imagebuilder.amazonaws.com'
+        - PolicyName: CloudWatchLogs
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogDelivery
+                  - logs:GetLogDelivery
+                  - logs:UpdateLogDelivery
+                  - logs:DeleteLogDelivery
+                  - logs:ListLogDeliveries
+                  - logs:PutResourcePolicy
+                  - logs:DescribeResourcePolicies
+                  - logs:DescribeLogGroups
+                Resource: '*'
+
+  StateMachineLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/states/${AWS::StackName}-pipeline-orchestration'
+      RetentionInDays: 7
+
+  CreatePipelineFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/state_machine/lambdas/create_pipeline/
+      Handler: handler.lambda_handler
+      Role: !GetAtt CreatePipelineLambdaRole.Arn
+      Timeout: 600
+
+  CreatePipelineLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        - arn:aws:iam::aws:policy/AWSXRayDaemonWriteAccess
+      Policies:
+        - PolicyName: S3ReadAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:ListBucket
+                Resource:
+                  - !Sub 'arn:aws:s3:::${RecipeBucketName}'
+                  - !Sub 'arn:aws:s3:::${RecipeBucketName}/*'
+                Condition:
+                  StringEquals:
+                    's3:ResourceAccount': !Ref AWS::AccountId
+        - PolicyName: ImageBuilderCreateAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - imagebuilder:CreateImagePipeline
+                  - imagebuilder:CreateImageRecipe
+                  - imagebuilder:CreateComponent
+                  - imagebuilder:TagResource
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:imagebuilder:${AWS::Region}:${AWS::AccountId}:image-pipeline/*'
+                  - !Sub 'arn:${AWS::Partition}:imagebuilder:${AWS::Region}:${AWS::AccountId}:image-recipe/*'
+                  - !Sub 'arn:${AWS::Partition}:imagebuilder:${AWS::Region}:${AWS::AccountId}:component/*'
+              # Image Builder checks read access on resources referenced by the new recipe/pipeline
+              - Effect: Allow
+                Action:
+                  - imagebuilder:GetComponent
+                  - imagebuilder:GetImageRecipe
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:imagebuilder:${AWS::Region}:${AWS::AccountId}:component/*'
+                  - !Sub 'arn:${AWS::Partition}:imagebuilder:${AWS::Region}:${AWS::AccountId}:image-recipe/*'
+              # Parent image: AWS-managed (account "aws") or a custom image in this account
+              - Effect: Allow
+                Action:
+                  - imagebuilder:GetImage
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:imagebuilder:${AWS::Region}:aws:image/*'
+                  - !Sub 'arn:${AWS::Partition}:imagebuilder:${AWS::Region}:${AWS::AccountId}:image/*'
+              - Effect: Allow
+                Action:
+                  - imagebuilder:GetInfrastructureConfiguration
+                Resource: !Ref InfrastructureConfigArn
+              - Effect: Allow
+                Action:
+                  - imagebuilder:GetDistributionConfiguration
+                Resource: !Ref DistributionConfigArn
+        - PolicyName: IAMServiceLinkedRole
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - iam:CreateServiceLinkedRole
+                Resource: 'arn:aws:iam::*:role/aws-service-role/imagebuilder.amazonaws.com/AWSServiceRoleForImageBuilder'
+                Condition:
+                  StringLike:
+                    'iam:AWSServiceName': 'imagebuilder.amazonaws.com'
+
+  MonitorPipelineFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/state_machine/lambdas/monitor_pipeline/
+      Handler: handler.lambda_handler
+      Role: !GetAtt MonitorPipelineLambdaRole.Arn
+
+  MonitorPipelineLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        - arn:aws:iam::aws:policy/AWSXRayDaemonWriteAccess
+      Policies:
+        - PolicyName: ImageBuilderReadAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - imagebuilder:GetImage
+                  - imagebuilder:GetImagePipeline
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:imagebuilder:${AWS::Region}:${AWS::AccountId}:image/*'
+                  - !Sub 'arn:${AWS::Partition}:imagebuilder:${AWS::Region}:${AWS::AccountId}:image-pipeline/*'
+
+  CleanupPipelineFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/state_machine/lambdas/cleanup_pipeline/
+      Handler: handler.lambda_handler
+      Role: !GetAtt CleanupPipelineLambdaRole.Arn
+      Timeout: 600
+
+  CleanupPipelineLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        - arn:aws:iam::aws:policy/AWSXRayDaemonWriteAccess
+      Policies:
+        - PolicyName: ImageBuilderDeleteAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - imagebuilder:DeleteImagePipeline
+                  - imagebuilder:DeleteImageRecipe
+                  - imagebuilder:DeleteComponent
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:imagebuilder:${AWS::Region}:${AWS::AccountId}:image-pipeline/*'
+                  - !Sub 'arn:${AWS::Partition}:imagebuilder:${AWS::Region}:${AWS::AccountId}:image-recipe/*'
+                  - !Sub 'arn:${AWS::Partition}:imagebuilder:${AWS::Region}:${AWS::AccountId}:component/*'
+
+Outputs:
+  ApiEndpoint:
+    Description: API Gateway endpoint URL for triggering pipelines and querying status
+    Value: !Sub 'https://${PipelineApi}.execute-api.${AWS::Region}.amazonaws.com/prod'

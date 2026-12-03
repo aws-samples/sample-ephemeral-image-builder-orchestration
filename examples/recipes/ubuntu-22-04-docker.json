@@ -1,0 +1,17 @@
+{
+  "name": "ubuntu-22-04-docker",
+  "version": "1.0.0",
+  "description": "Ubuntu 22.04 LTS with Docker CE for container workloads",
+  "parentImage": "arn:aws:imagebuilder:us-east-1:aws:image/ubuntu-server-22-lts-x86/x.x.x",
+  "components": [
+    {
+      "componentKey": "components/update-system.yaml"
+    },
+    {
+      "componentKey": "components/install-docker.yaml"
+    },
+    {
+      "componentKey": "components/security-hardening.yaml"
+    }
+  ]
+}

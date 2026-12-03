@@ -1,0 +1,18 @@
+name: UpdateSystem
+description: Update system packages to latest versions
+schemaVersion: 1.0
+phases:
+  - name: build
+    steps:
+      - name: UpdatePackageManager
+        action: ExecuteBash
+        inputs:
+          commands:
+            - apt-get update -y
+            - apt-get upgrade -y
+      - name: CleanupCache
+        action: ExecuteBash
+        inputs:
+          commands:
+            - apt-get clean
+            - rm -rf /var/lib/apt/lists/*

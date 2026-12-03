@@ -1,0 +1,44 @@
+name: InstallMonitoringAgent
+description: Install CloudWatch agent for system monitoring
+schemaVersion: 1.0
+phases:
+  - name: build
+    steps:
+      - name: DownloadCloudWatchAgent
+        action: ExecuteBash
+        inputs:
+          commands:
+            - wget https://s3.amazonaws.com/amazoncloudwatch-agent/ubuntu/amd64/latest/amazon-cloudwatch-agent.deb -O /tmp/amazon-cloudwatch-agent.deb
+      - name: InstallAgent
+        action: ExecuteBash
+        inputs:
+          commands:
+            - dpkg -i /tmp/amazon-cloudwatch-agent.deb
+            - rm /tmp/amazon-cloudwatch-agent.deb
+      - name: ConfigureAgent
+        action: ExecuteBash
+        inputs:
+          commands:
+            - |
+              cat > /opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json << 'EOF'
+              {
+                "metrics": {
+                  "namespace": "CustomMetrics",
+                  "metrics_collected": {
+                    "mem": {
+                      "measurement": [
+                        {"name": "mem_used_percent", "rename": "MemoryUtilization", "unit": "Percent"}
+                      ],
+                      "metrics_collection_interval": 60
+                    },
+                    "disk": {
+                      "measurement": [
+                        {"name": "used_percent", "rename": "DiskUtilization", "unit": "Percent"}
+                      ],
+                      "metrics_collection_interval": 60,
+                      "resources": ["*"]
+                    }
+                  }
+                }
+              }
+              EOF

@@ -1,0 +1,184 @@
+{
+  "Comment": "Ephemeral EC2 Image Builder Pipeline Orchestration",
+  "StartAt": "CreatePipeline",
+  "States": {
+    "CreatePipeline": {
+      "Type": "Task",
+      "Resource": "${CreatePipelineFunctionArn}",
+      "Comment": "Create ephemeral Image Builder pipeline from S3 recipe",
+      "Parameters": {
+        "recipeBucket.$": "$.recipeBucket",
+        "recipeKey.$": "$.recipeKey",
+        "pipelineName.$": "$.pipelineName",
+        "infrastructureConfigurationArn.$": "$.infrastructureConfigurationArn",
+        "distributionConfigurationArn.$": "$.distributionConfigurationArn",
+        "executionId.$": "$$.Execution.Name"
+      },
+      "ResultPath": "$.pipelineMetadata",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed",
+            "ThrottlingException",
+            "ServiceException"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error",
+          "Next": "Failed"
+        }
+      ],
+      "Next": "StartPipelineExecution"
+    },
+    "StartPipelineExecution": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:imagebuilder:startImagePipelineExecution",
+      "Comment": "Start Image Builder pipeline execution",
+      "Parameters": {
+        "ImagePipelineArn.$": "$.pipelineMetadata.pipelineArn",
+        "ClientToken.$": "$$.Execution.Name"
+      },
+      "ResultPath": "$.executionMetadata",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "ThrottlingException",
+            "ServiceException"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error",
+          "Next": "CleanupOnError"
+        }
+      ],
+      "Next": "WaitForBuild"
+    },
+    "WaitForBuild": {
+      "Type": "Wait",
+      "Comment": "Wait 60 seconds before checking build status",
+      "Seconds": 60,
+      "Next": "MonitorExecution"
+    },
+    "MonitorExecution": {
+      "Type": "Task",
+      "Resource": "${MonitorPipelineFunctionArn}",
+      "Comment": "Check Image Builder execution status",
+      "Parameters": {
+        "imageArn.$": "$.executionMetadata.ImageBuildVersionArn"
+      },
+      "ResultPath": "$.buildStatus",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "ThrottlingException"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 5,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Next": "CheckBuildStatus"
+    },
+    "CheckBuildStatus": {
+      "Type": "Choice",
+      "Comment": "Route based on build status",
+      "Choices": [
+        {
+          "Variable": "$.buildStatus.status",
+          "StringEquals": "AVAILABLE",
+          "Next": "BuildSucceeded"
+        },
+        {
+          "Or": [
+            {
+              "Variable": "$.buildStatus.status",
+              "StringEquals": "FAILED"
+            },
+            {
+              "Variable": "$.buildStatus.status",
+              "StringEquals": "CANCELLED"
+            }
+          ],
+          "Next": "BuildFailed"
+        }
+      ],
+      "Default": "WaitForBuild"
+    },
+    "BuildSucceeded": {
+      "Type": "Pass",
+      "Comment": "Build completed successfully",
+      "Next": "Cleanup"
+    },
+    "BuildFailed": {
+      "Type": "Pass",
+      "Comment": "Build failed or was cancelled",
+      "Next": "Cleanup"
+    },
+    "Cleanup": {
+      "Type": "Task",
+      "Resource": "${CleanupPipelineFunctionArn}",
+      "Comment": "Delete ephemeral pipeline resources",
+      "Parameters": {
+        "pipelineArn.$": "$.pipelineMetadata.pipelineArn",
+        "recipeArn.$": "$.pipelineMetadata.recipeArn",
+        "componentArns.$": "$.pipelineMetadata.componentArns"
+      },
+      "ResultPath": "$.cleanupStatus",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed",
+            "ThrottlingException"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 5,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Next": "Success"
+    },
+    "CleanupOnError": {
+      "Type": "Task",
+      "Resource": "${CleanupPipelineFunctionArn}",
+      "Comment": "Delete ephemeral pipeline resources after error",
+      "Parameters": {
+        "pipelineArn.$": "$.pipelineMetadata.pipelineArn",
+        "recipeArn.$": "$.pipelineMetadata.recipeArn",
+        "componentArns.$": "$.pipelineMetadata.componentArns"
+      },
+      "ResultPath": "$.cleanupStatus",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed",
+            "ThrottlingException"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 5,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Next": "Failed"
+    },
+    "Success": {
+      "Type": "Succeed",
+      "Comment": "Pipeline execution completed successfully"
+    },
+    "Failed": {
+      "Type": "Fail",
+      "Comment": "Pipeline execution failed"
+    }
+  }
+}

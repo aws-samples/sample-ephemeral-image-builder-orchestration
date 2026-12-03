@@ -1,0 +1,11 @@
+{
+  "name": "amazon-linux-2023-base",
+  "version": "1.0.0",
+  "description": "Amazon Linux 2023 base image with system updates",
+  "parentImage": "arn:aws:imagebuilder:us-east-1:aws:image/amazon-linux-2023-x86/x.x.x",
+  "components": [
+    {
+      "componentKey": "components/update-system-al2023.yaml"
+    }
+  ]
+}

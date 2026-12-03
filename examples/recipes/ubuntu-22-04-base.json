@@ -1,0 +1,11 @@
+{
+  "name": "ubuntu-22-04-base",
+  "version": "1.0.0",
+  "description": "Ubuntu 22.04 LTS base image with system updates",
+  "parentImage": "arn:aws:imagebuilder:us-east-1:aws:image/ubuntu-server-22-lts-x86/x.x.x",
+  "components": [
+    {
+      "componentKey": "components/update-system.yaml"
+    }
+  ]
+}
